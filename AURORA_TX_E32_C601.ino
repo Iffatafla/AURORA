@@ -23,6 +23,9 @@
 */
 
 #include <Arduino.h>
+#ifdef ARDUINO_ARCH_ESP32
+#include <esp_system.h>
+#endif
 #include <Wire.h>
 #include <math.h>
 // Model L3 hasil identifikasi data nyata (kf_identify.py / pv_static.py, data 2-3 Nov 2026).
@@ -91,6 +94,10 @@ const uint32_t ACK_TIMEOUT_MS     = 3000;
 // Arduino IDE membuat prototipe fungsi otomatis di bagian atas; tipe yang dipakai sebagai parameter
 // fungsi harus sudah dikenal sebelum prototipe itu.
 struct SeqStep { int16_t duty; uint16_t sec; int8_t mark; const char *say; };  // mark -2 = langkah senyap (tanpa buzzer/print)
+// duty >= 0 : duty manual | -1 : mode a2 (PIR) | -10/-11/-12 : mode a3 (closed-loop) dengan level dipaksa
+const int16_t STEP_CL_MOTION = -10;   // "gerakan"  -> setpoint SP_MOTION_W   (25 W)
+const int16_t STEP_CL_COOL   = -11;   // "cooldown" -> setpoint SP_COOLDOWN_W (11 W)
+const int16_t STEP_CL_STBY   = -12;   // "standby"  -> setpoint SP_STANDBY_W  (6,5 W)
 
 // ================= Mode & State Kontrol Dimming =================
 enum DimMode {
@@ -149,7 +156,11 @@ int   batLevel = 0;                   // level hemat aktif (dikirim sebagai bat_
 float batAvgV  = NAN;                 // rata-rata V_bat berbeban 60 s
 // =====================================================================
 
-const int DUTY_MAX = 40;   // uji 1 Nov: >40% lampu mati (proteksi trip), 40% ~27 W P_main
+const int SESI_DUTY_MAX = 50;   // batas duty manual SAAT SESI (lampu baru 26 Nov: 50% = 25 W)
+extern bool sessionActive;
+const int DUTY_MAX = 40;
+const uint32_t PIR_FULL_MAX_MS = 45000;   // level penuh (gerakan) maks 45 s berturut-turut
+const uint32_t PIR_REST_MS     = 60000;   // lalu standby paksa 60 s   // uji 1 Nov: >40% lampu mati (proteksi trip), 40% ~27 W P_main
 // Duty standby (mode PIR, tanpa gerakan, malam).
 const int standbyDuty = 10; // ~7 W P_main (uji 1 Nov)
 const uint32_t PIR_HOLD_FULL_MS = 8000;    // Tahan 100% selama 8 detik sejak gerakan terakhir
@@ -192,6 +203,9 @@ uint32_t waitingAckSeq = 0, txTime = 0;
 bool waitingAck = false;
 String loraRxBuf;
 uint32_t consecutiveLoraTimeout = 0;
+// MODE LOGGING: false = kode 13 COMMUNICATION_FAULT tidak pernah dinaikkan (RX/dashboard tidak dinyalakan,
+// atau konfigurasi LoRa gagal). Ubah ke true saat sistem lengkap (TX + RX + dashboard) dipakai.
+const bool LORA_COMM_FAULT_ON = false;
 bool     loraTxFlag = false;   // 1 pada baris CSV berikutnya setelah LoRa memancar (untuk pipeline Python)
 
 // =====================================================================
@@ -773,7 +787,7 @@ void evaluateAnomalyLayers() {
   if (thermLatch) raise(THERMAL_ABNORMAL);
 
   // 6. Kegagalan komunikasi LoRa
-  if (consecutiveLoraTimeout >= 3) raise(COMMUNICATION_FAULT);
+  if (LORA_COMM_FAULT_ON && consecutiveLoraTimeout >= 3) raise(COMMUNICATION_FAULT);
 
   // ===================================================================
   // Histeresis label DIHAPUS (15 Nov). Yang dipakai hanya PERSISTENCE (tunda-nyala).
@@ -1230,7 +1244,7 @@ void printAll() {
 void applySyncedPWM(int pct) {
   // Batas duty: DUTY_MAX untuk semua mode, kecuali closed-loop (boleh sampai CL_DUTY_LIMIT)
   bool clMode   = (currentDimMode == MODE_CLOSED_LOOP || currentDimMode == MODE_PIR_CL);
-  hplPercent    = constrain(pct, 0, clMode ? max(DUTY_MAX, CL_DUTY_LIMIT) : DUTY_MAX);
+  hplPercent    = constrain(pct, 0, clMode ? max(DUTY_MAX, CL_DUTY_LIMIT) : (sessionActive ? SESI_DUTY_MAX : DUTY_MAX));
   currentPwmRaw = ((uint32_t)hplPercent * PWM_MAX) / 100;
 
   ledcWrite(PIN_PWM_HPL, currentPwmRaw);
@@ -1239,7 +1253,7 @@ void applySyncedPWM(int pct) {
 
 void setManualPWM(int pct) {
   currentDimMode = MODE_MANUAL_PWM;
-  targetPercent  = constrain(pct, 0, DUTY_MAX);
+  targetPercent  = constrain(pct, 0, sessionActive ? SESI_DUTY_MAX : DUTY_MAX);
   if (!csvOnlyMode) {
     Serial.printf(">> [PWM MANUAL SOFT-RAMP] Target Duty = %d%% (Aktual sekarang: %d%%)\n",
                   targetPercent, hplPercent);
@@ -1342,6 +1356,7 @@ void updateClosedLoop() {
 // Pengaman suhu NTC3 sama dengan clNN: >=55 C acuan diturunkan, >=65 C ke standby, NTC3 NA -> tanpa CL.
 // ---------------------------------------------------------------------
 float clMul = 1.0f;                   // pengali koreksi duty (duty_pwm = level x clMul)
+int   seqForcedLevel = -1;           // >= 0: level PIR dipaksa oleh langkah sesi closed-loop (a3); -1: normal
 float clDerate = 1.0f;                // faktor derating suhu, berubah perlahan
 float lastClSampleT = -1.0f;
 
@@ -1393,7 +1408,9 @@ int pirClDuty(int level) {
     float lampW = (clSetpointW(level) - 1.7f) * BAT_FRAC[batLevel] * clDerate;   // f_bat & f_T hanya pada cabang lampu
     float ref   = 1.7f + max(lampW, LAMP_MIN_W);                                  // 1.7 W = konsumsi board
     // sensor cahaya lampu: bila lampu/beban dinyatakan rusak, JANGAN memaksa daya naik
-    bool lampBad = (data.faultMask & ((1u << LAMP_FAULT) | (1u << LOAD_FAULT))) != 0;
+    // Saat sesi logging (level dipaksa), JANGAN tahan kenaikan daya: model/aturan lampu masih milik lampu lama,
+    // alarm LOAD/LAMP palsu akan mengunci closed-loop di bawah 25 W (diubah 26 Nov saat lampu diganti).
+    bool lampBad = seqForcedLevel < 0 && (data.faultMask & ((1u << LAMP_FAULT) | (1u << LOAD_FAULT))) != 0;
     if (data.mainOk && !isnan(data.mainW) && hplPercent == targetPercent) {
       float err = ref - data.mainW;
       if (lampBad && err > 0) err = 0;
@@ -1457,19 +1474,31 @@ int computeLuxPirTarget(float luxAmb) {
     pirMotionActive  = true;
   }
 
-  // Jika baru ada gerakan dalam 8 detik terakhir -> Full Bright 100%
+  // Jika baru ada gerakan dalam 8 detik terakhir -> level penuh
+  // 28 Nov: level penuh maksimal PIR_FULL_MAX_MS berturut-turut (gerakan beruntun), lalu standby
+  //         selama PIR_REST_MS walau ada gerakan, agar lampu tidak panas (log sesiE 27 Nov: 47 s di 40%).
+  static uint32_t fullSince = 0, restUntil = 0;
   if (pirMotionActive) {
     uint32_t elapsed = now - lastPirMotionMs;
     if (elapsed <= PIR_HOLD_FULL_MS) {
+      if ((int32_t)(restUntil - now) > 0) return standbyDuty;
+      if (fullSince == 0) fullSince = now;
+      if (now - fullSince > PIR_FULL_MAX_MS) {
+        fullSince = 0; restUntil = now + PIR_REST_MS;
+        Serial.println(F("# PIR: level penuh > 45 s berturut-turut, istirahat 60 s di standby (pengaman panas)"));
+        return standbyDuty;
+      }
       return DUTY_MAX;
     } else if (elapsed <= (PIR_HOLD_FULL_MS + PIR_COOLDOWN_MS)) {
+      fullSince = 0;
       return 20; // Fase Cooldown 4 detik (20%)
     } else {
       pirMotionActive = false;
     }
   }
 
-  // Kondisi Malam Standby (Tidak ada gerakan): duty tetap 15%
+  // Kondisi Malam Standby (Tidak ada gerakan)
+  fullSince = 0;
   return standbyDuty;
 }
 
@@ -1484,7 +1513,7 @@ void beep(int times, int onMs = 100, int offMs = 100) {
 // =====================================================================
 //        SESI LOGGING OTOMATIS (untuk pipeline Python / Kalman)
 // =====================================================================
-// Ketik: sesiD, sesiD2, sesiE, sesiF1, sesiF2   |   stop = hentikan sesi
+// Ketik: sesiCL, sesiD, sesiD2, sesiE, sesiMalam (D+D2+E), sesiF1, sesiF2   |   stop = hentikan sesi
 // Setiap langkah: duty (atau -1 = mode a2), lama [detik], penanda fault, dan instruksi.
 //   mark = -1 : tidak ada penanda
 //   mark =  0 : AKHIR fault  (dicetak "#MARK,t,0")
@@ -1494,43 +1523,58 @@ void beep(int times, int onMs = 100, int offMs = 100) {
 //               1x pendek = ganti langkah | 3x = sesi selesai
 // (struct SeqStep didefinisikan di bagian atas file - lihat catatan di sana)
 
+// ---- Sesi MALAM (lampu hidup). Aturan keselamatan lampu (diminta 26 Nov):
+//   * TIDAK ADA dua langkah berduty > 0 berurutan: setiap langkah disusul OFF (duty 0);
+//   * langkah "panas" (duty 30/40/50 atau closed-loop 25 W) MAKSIMAL 45 s, disusul OFF 90 s;
+//   * duty 10/20% maksimal 90 s, disusul OFF 30 s;
+//   * "gerakan PIR" simulasi = OFF, lalu closed-loop a3 25 W selama 8 s, cooldown 11 W 4 s, lalu OFF lagi;
+//   * pengaman suhu NTC3 (lihat updateSession): langkah panas ditahan sampai NTC3 <= 38 C, dipersingkat bila NTC3 >= 45 C.
+#define SQ_OFF(s)    {0,(s),-1,nullptr}
+#define SQ_LOW(d)    {(d),90,-1,nullptr}, {0,30,-1,nullptr}
+#define SQ_HOT(d)    {(d),45,-1,nullptr}, {0,90,-1,nullptr}
+#define SQ_CLM(t)    {STEP_CL_MOTION,(t),-1,nullptr}, {0,90,-1,nullptr}
+#define SQ_PIR(gap)  {0,(gap),-2,nullptr}, {STEP_CL_MOTION,8,-2,nullptr}, {STEP_CL_COOL,4,-2,nullptr}
+#define RND_A  SQ_OFF(60), SQ_LOW(10), SQ_LOW(20), SQ_HOT(30), SQ_HOT(40), SQ_CLM(45), SQ_HOT(50)
+#define RND_B  SQ_CLM(45), SQ_HOT(40), SQ_HOT(30), SQ_LOW(20), SQ_LOW(10), SQ_HOT(50)
+#define RND_C  SQ_LOW(20), SQ_CLM(30), SQ_LOW(10), SQ_HOT(40), SQ_HOT(50)
+#define RND_D  SQ_LOW(10), SQ_HOT(30), SQ_CLM(30), SQ_LOW(20), SQ_HOT(40), SQ_HOT(50)
+#define RND_E  SQ_HOT(40), SQ_LOW(10), SQ_CLM(45), SQ_LOW(20), SQ_HOT(50)
+
+const SeqStep SEQ_CL[] = {   // UJI AWAL 25 W (~5 menit): pastikan lampu tidak trip dan duty yang dibutuhkan <= CL_DUTY_LIMIT
+  {0,30,-1,"Uji awal 25 W: pantau duty, P_main, NTC3. Lampu harus tetap menyala (tidak trip)"},
+  {STEP_CL_MOTION,30,-1,"Closed-loop 25 W (30 s)"}, {0,120,-1,"OFF 120 s (pendinginan)"},
+  {STEP_CL_MOTION,45,-1,"Closed-loop 25 W (45 s)"}, {0,60,-1,nullptr}};
+// Skema lama (dipulihkan 27 Nov atas permintaan, untuk kalibrasi ulang lampu baru): 200-210 s per level.
 const SeqStep SEQ_D[] = {   // TRAIN malam (~45 menit; level 0/10/20/30/40)
   {0,210,-1,nullptr},{10,210,-1,nullptr},{DUTY_MAX,210,-1,nullptr},{10,210,-1,nullptr},{30,210,-1,nullptr},
   {20,210,-1,nullptr},{10,210,-1,nullptr},{DUTY_MAX,210,-1,nullptr},{0,210,-1,nullptr},{10,210,-1,nullptr},
   {30,210,-1,nullptr},{DUTY_MAX,210,-1,nullptr},{10,210,-1,nullptr}};
 const SeqStep SEQ_D2[] = {  // VAL malam (~20 menit)
   {10,200,-1,nullptr},{30,200,-1,nullptr},{10,200,-1,nullptr},{DUTY_MAX,200,-1,nullptr},{20,200,-1,nullptr},{0,200,-1,nullptr}};
-const SeqStep SEQ_E[] = {   // TEST malam (~40 menit): 20 menit urutan duty + 20 menit simulasi PIR terjadwal
+const SeqStep SEQ_E[] = {   // TEST malam (~40 menit): 20 menit urutan duty + 20 menit mode a2 dengan PIR SUNGGUHAN
   {DUTY_MAX,200,-1,nullptr},{10,200,-1,nullptr},{20,200,-1,nullptr},{30,200,-1,nullptr},{0,200,-1,nullptr},{10,200,-1,nullptr},
-  // 20 menit simulasi PIR TERJADWAL (PIR rusak): standby 10%, "gerakan" pada jeda acak tetap
-  // -> 40% selama 8 s -> 20% selama 4 s -> kembali 10%. Sama persis dengan logika mode a2.
-  {10,1,-1,"Simulasi PIR terjadwal 20 menit: JANGAN sentuh alat"},
-  {10,45,-2,nullptr}, {DUTY_MAX,8,-2,nullptr}, {20,4,-2,nullptr}, {10,90,-2,nullptr}, {DUTY_MAX,8,-2,nullptr}, {20,4,-2,nullptr},
-  {10,30,-2,nullptr}, {DUTY_MAX,8,-2,nullptr}, {20,4,-2,nullptr}, {10,120,-2,nullptr}, {DUTY_MAX,8,-2,nullptr}, {20,4,-2,nullptr},
-  {10,60,-2,nullptr}, {DUTY_MAX,8,-2,nullptr}, {20,4,-2,nullptr}, {10,25,-2,nullptr}, {DUTY_MAX,8,-2,nullptr}, {20,4,-2,nullptr},
-  {10,100,-2,nullptr}, {DUTY_MAX,8,-2,nullptr}, {20,4,-2,nullptr}, {10,50,-2,nullptr}, {DUTY_MAX,8,-2,nullptr}, {20,4,-2,nullptr},
-  {10,80,-2,nullptr}, {DUTY_MAX,8,-2,nullptr}, {20,4,-2,nullptr}, {10,35,-2,nullptr}, {DUTY_MAX,8,-2,nullptr}, {20,4,-2,nullptr},
-  {10,110,-2,nullptr}, {DUTY_MAX,8,-2,nullptr}, {20,4,-2,nullptr}, {10,40,-2,nullptr}, {DUTY_MAX,8,-2,nullptr}, {20,4,-2,nullptr},
-  {10,70,-2,nullptr}, {DUTY_MAX,8,-2,nullptr}, {20,4,-2,nullptr}, {10,57,-2,nullptr}, {DUTY_MAX,8,-2,nullptr}, {20,4,-2,nullptr},
-  {10,10,-2,nullptr}};
-const SeqStep SEQ_F1[] = {  // LAMP_FAULT (~9 menit). Lampu 40% maks 150 s berturut-turut, diselingi 0% agar tidak panas
-  {DUTY_MAX,60,-1,"Duty 40% normal, tunggu..."},
-  {DUTY_MAX,90,7,"TUTUP sensor lampu (BH1750 0x23) SEKARANG"},
-  {0,90,0,"BUKA tutup sensor lampu. Duty 0% (pendinginan)"},
-  {DUTY_MAX,60,-1,"Duty 40% normal, tunggu..."},
-  {DUTY_MAX,90,7,"TUTUP sensor lampu SEKARANG"},
-  {0,90,0,"BUKA tutup sensor lampu. Duty 0% (pendinginan)"},
-  {0,30,-1,nullptr}};
-const SeqStep SEQ_F2[] = {  // LOAD_FAULT (~13 menit). Kabel dicabut/dipasang HANYA saat duty 0
-  {0,60,-1,"Duty 0%. CABUT satu kabel lampu HPL sekarang (lampu mati, aman)"},
-  {DUTY_MAX,120,8,"Duty 40% dengan kabel lampu tercabut"},
-  {0,60,0,"Duty 0%. PASANG kembali kabel lampu"},
-  {DUTY_MAX,120,-1,"Normal: duty 40% dengan lampu terpasang"},
-  {0,60,-1,"Duty 0%. CABUT lagi kabel lampu"},
-  {DUTY_MAX,120,8,"Duty 40% dengan kabel lampu tercabut"},
-  {0,60,0,"Duty 0%. PASANG kembali kabel lampu"},
-  {DUTY_MAX,120,-1,"Normal: duty 40%"},
-  {0,30,-1,nullptr}};
+  {-1,1200,-1,"Mode a2 + PIR sungguhan 20 menit: lewat di depan PIR sesekali (jeda acak), catat jamnya"},
+  {0,10,-1,nullptr}};
+// F1/F2 (malam): duty > 0 MAKSIMAL 60 s berturut-turut; tiap sesi <= 15 menit. Aksi fisik (tutup sensor / cabut kabel)
+// HANYA di langkah duty 0. F1: 60 s OFF di antara segmen ON (lampu tetap menyala saat sensor ditutup).
+// F2: 45 s OFF; lampu hanya memanas di segmen "normal" (saat tercabut tidak ada beban lampu).
+#define F1_LOOP(D) \
+  {0,60,-1,"Duty 0%. TUTUP sensor lampu (BH1750 0x23) sekarang, selesai sebelum 60 s habis"}, \
+  {D,60,7,"Duty " #D "%, sensor TERTUTUP (fault)"}, \
+  {0,60,0,"Duty 0%. BUKA tutup sensor lampu"}, \
+  {D,60,-1,"Duty " #D "%, sensor TERBUKA (normal)"}
+#define F2_LOOP(D) \
+  {0,45,-1,"Duty 0%. CABUT satu kabel lampu HPL sekarang, selesai sebelum 45 s habis"}, \
+  {D,60,8,"Duty " #D "%, kabel TERCABUT (fault)"}, \
+  {0,45,0,"Duty 0%. PASANG kembali kabel lampu"}, \
+  {D,60,-1,"Duty " #D "%, kabel terpasang (normal)"}
+const SeqStep SEQ_F1[] = {  // LAMP_FAULT: 3 putaran (40/30/40) + 1 fault tambahan (30) = 4 fault, 3 normal, 14,5 menit
+  F1_LOOP(40), F1_LOOP(30), F1_LOOP(40),
+  {0,60,-1,"Duty 0%. TUTUP sensor lampu sekarang, selesai sebelum 60 s habis"},
+  {30,60,7,"Duty 30%, sensor TERTUTUP (fault)"},
+  {0,30,0,"Duty 0%. BUKA tutup sensor lampu. Selesai"}};
+const SeqStep SEQ_F2[] = {  // LOAD_FAULT: 4 putaran (40/30/40/30) = 4 fault, 4 normal, 14,5 menit
+  F2_LOOP(40), F2_LOOP(30), F2_LOOP(40), F2_LOOP(30), {0,30,-1,nullptr}};
 
 // ---- Sesi SIANG (lampu mati, duty 0) ----
 const SeqStep SEQ_A[]  = {{0,2700,-1,"Sesi A (train siang) 45 menit: jangan sentuh alat"}};
@@ -1574,14 +1618,42 @@ uint32_t    seqStepStart = 0;
 const char *seqName = "";
 bool        sessionActive = false;
 
+// Rangkaian sesi otomatis (sesiMalam = D -> D2 -> E, tanpa perlu mengetik di antaranya)
+const SeqStep *chainSteps[4]; int chainLen[4]; const char *chainName[4];
+int chainN = 0, chainPos = 0;
+
+// Pengaman suhu lampu (NTC3) untuk SEMUA sesi
+const int16_t  SEQ_HIGH_DUTY  = 40;      // langkah sesi dengan duty >= ini ...
+const uint16_t SEQ_HIGH_MAX_S = 45;      // ... maksimal 45 s
+const float    SEQ_START_MAX_C = 38.0f;     // langkah panas hanya dimulai bila NTC3 <= ini (suhu "dingin" log D 4 Nov)
+const float    SEQ_ABORT_C     = 45.0f;     // NTC3 >= ini: langkah berduty dipersingkat (= awal derating closed-loop)
+const uint32_t SEQ_HOLD_MAX_MS = 600000UL;  // menunggu dingin maksimal 10 menit, lewat itu sesi dibatalkan
+bool           seqHolding = false;
+uint32_t       seqHoldStart = 0, seqHoldMsg = 0;
+
+bool stepIsCl(const SeqStep &st)  { return st.duty <= STEP_CL_MOTION && st.duty >= STEP_CL_STBY; }
+bool stepIsHot(const SeqStep &st) { return st.sec >= 20 && (st.duty >= 30 || st.duty == STEP_CL_MOTION); }
+
 void applySeqStep() {
   const SeqStep &st = seqSteps[seqIdx];
-  if (st.duty >= 0) setManualPWM(st.duty);
-  else              startAdaptivePirMode();
+  char lbl[16];
+  if (stepIsCl(st)) {
+    seqForcedLevel = (st.duty == STEP_CL_MOTION) ? DUTY_MAX : (st.duty == STEP_CL_COOL ? 20 : standbyDuty);
+    if (currentDimMode != MODE_PIR_CL) {              // clMul/clDerate dipertahankan antar langkah, seperti operasi a3 sebenarnya
+      float m = clMul, d = clDerate;
+      startPirClMode();
+      clMul = m; clDerate = d;
+    }
+    snprintf(lbl, sizeof(lbl), "CL %.1fW", clSetpointW(seqForcedLevel));
+  } else {
+    seqForcedLevel = -1;
+    if (st.duty >= 0) { setManualPWM(st.duty); snprintf(lbl, sizeof(lbl), "%d", (int)st.duty); }
+    else              { startAdaptivePirMode(); snprintf(lbl, sizeof(lbl), "a2"); }
+  }
   if (st.mark >= 0) Serial.printf("#MARK,%.2f,%d\n", millis() / 1000.0f, st.mark);
   if (st.mark != -2)
   Serial.printf("# SESI %s langkah %d/%d: duty=%s, %u s%s%s\n", seqName, seqIdx + 1, seqLen,
-                st.duty >= 0 ? String(st.duty).c_str() : "a2", st.sec,
+                lbl, (unsigned)st.sec,
                 st.say ? " -> " : "", st.say ? st.say : "");
   if (seqKeepDuty || st.mark == -2) { /* demo / simulasi PIR: tanpa buzzer */ }
   else if (st.mark > 0)  beep(1, 400);
@@ -1589,18 +1661,23 @@ void applySeqStep() {
   else                   beep(1, 60);
 }
 
+int seqStartStep = 0;   // 28 Nov: langkah awal (0-based) untuk melanjutkan sesi yang terputus, mis. "sesiD 4"
 void startSession(const SeqStep *steps, int n, const char *name) {
-  seqSteps = steps; seqLen = n; seqIdx = 0; seqName = name;
-  sessionActive = true; seqStepStart = millis();
+  int st = (seqStartStep > 0 && seqStartStep < n) ? seqStartStep : 0;
+  seqStartStep = 0;
+  seqSteps = steps; seqLen = n; seqIdx = st; seqName = name;
+  if (st > 0) Serial.printf("# SESI %s DILANJUTKAN mulai langkah %d/%d\n", name, st + 1, n);
+  sessionActive = true; seqStepStart = millis(); seqHolding = false;
   uint32_t total = 0;
   for (int i = 0; i < n; i++) total += steps[i].sec;
-  Serial.printf("# SESI %s MULAI (%lu menit). Ketik 'stop' untuk membatalkan.\n", name, (unsigned long)(total / 60));
+  Serial.printf("# SESI %s MULAI (%lu menit, belum termasuk jeda dingin). Ketik 'stop' untuk membatalkan.\n", name, (unsigned long)(total / 60));
   applySeqStep();
 }
 
 void stopSession(const char *why) {
   if (!sessionActive) return;
   sessionActive = false;
+  chainN = 0; seqHolding = false; seqForcedLevel = -1;
   // bila sesi berhenti di tengah fault, tutup penandanya
   for (int i = seqIdx; i >= 0; i--) {
     if (seqSteps[i].mark > 0) { Serial.printf("#MARK,%.2f,0\n", millis() / 1000.0f); break; }
@@ -1613,13 +1690,50 @@ void stopSession(const char *why) {
 
 void updateSession() {
   if (!sessionActive) return;
-  if (millis() - seqStepStart < (uint32_t)seqSteps[seqIdx].sec * 1000UL) return;
+  const SeqStep &cur = seqSteps[seqIdx];
+  float T = data.ntcT[NTC_CTRL_INDEX];
+  // 28 Nov: langkah duty >= 40% dibatasi 45 s (ESP32 berulang kali reset saat 40% > ~50 s)
+  uint32_t stepSec = (cur.duty >= SEQ_HIGH_DUTY && cur.sec > SEQ_HIGH_MAX_S) ? SEQ_HIGH_MAX_S : cur.sec;
+  bool elapsed = millis() - seqStepStart >= stepSec * 1000UL;
+
+  // Pengaman 1: lampu terlalu panas saat langkah berduty -> langkah dipersingkat (langkah berikutnya biasanya OFF)
+  if (!seqHolding && !elapsed && stepIsHot(cur) && !isnan(T) && T >= SEQ_ABORT_C) {   // 28 Nov: hanya langkah panas (dulu langkah 10/20% ikut terlewat)
+    Serial.printf("# SUHU: NTC3 %.1f C >= %.0f C, langkah %d dipersingkat\n", T, SEQ_ABORT_C, seqIdx + 1);
+    elapsed = true;
+  }
+  if (!elapsed && !seqHolding) return;
+
+  // Pengaman 2: langkah panas berikutnya baru dimulai setelah lampu dingin (NTC3 <= 38 C); lampu dimatikan selama menunggu
+  int nxt = seqIdx + 1;
+  if (nxt < seqLen && stepIsHot(seqSteps[nxt]) && (isnan(T) || T > SEQ_START_MAX_C)) {
+    if (!seqHolding) {
+      seqHolding = true; seqHoldStart = millis(); seqHoldMsg = 0;
+      setManualPWM(0); seqForcedLevel = -1;
+    }
+    if (millis() - seqHoldStart > SEQ_HOLD_MAX_MS) {
+      stopSession("DIBATALKAN: lampu tidak dingin (NTC3 > 38 C atau tidak terbaca) selama 10 menit");
+      return;
+    }
+    if (millis() - seqHoldMsg >= 15000UL) {
+      seqHoldMsg = millis();
+      Serial.printf("# TUNGGU DINGIN: NTC3 %.1f C, mulai langkah %d bila <= %.0f C (lampu OFF)\n", T, nxt + 1, SEQ_START_MAX_C);
+    }
+    return;
+  }
+  seqHolding = false;
   seqStepStart = millis();
   if (++seqIdx >= seqLen) {
     seqIdx = seqLen - 1;
     if (seqKeepDuty) {                       // demo: berhenti tanpa mematikan lampu
       sessionActive = false;
       Serial.printf("# SESI %s SELESAI (duty dipertahankan)\n", seqName);
+      return;
+    }
+    if (chainPos + 1 < chainN) {             // rangkaian: lanjut otomatis ke sesi berikutnya
+      Serial.printf("# SESI %s SELESAI. Lanjut otomatis ke sesi %s\n", seqName, chainName[chainPos + 1]);
+      beep(1, 300);
+      chainPos++;
+      startSession(chainSteps[chainPos], chainLen[chainPos], chainName[chainPos]);
       return;
     }
     stopSession("SELESAI - simpan file sekarang");
@@ -1901,10 +2015,26 @@ void handleSerial() {
   if (in.equalsIgnoreCase("turun2")) { seqKeepDuty = true; startSession(TURUN2, 2, "turun2 (15->5)"); return; }
   if (in.equalsIgnoreCase("turun3")) { seqKeepDuty = true; startSession(TURUN3, 2, "turun3 (12->2)"); return; }
   if (in.startsWith("sesi") || in.startsWith("SESI") || in.startsWith("Sesi")) seqKeepDuty = false;
+  {  // "sesiD 4" / "sesiE 7": lanjutkan sesi dari langkah ke-N (nomor sesuai pesan "langkah N/..")
+    int sp = in.indexOf(' ');
+    if (sp > 0 && in.substring(0, 4).equalsIgnoreCase("sesi")) {
+      int nStep = in.substring(sp + 1).toInt();
+      if (nStep >= 1) { seqStartStep = nStep - 1; in = in.substring(0, sp); }
+    }
+  }
   if (in.equalsIgnoreCase("sesiA"))  { startSession(SEQ_A,  1, "A (train siang)"); return; }
   if (in.equalsIgnoreCase("sesiA2")) { startSession(SEQ_A2, 1, "A2 (val siang)"); return; }
   if (in.equalsIgnoreCase("sesiB"))  { startSession(SEQ_B,  1, "B (test siang)"); return; }
   if (in.equalsIgnoreCase("sesiC"))  { startSession(SEQ_C,  sizeof(SEQ_C) / sizeof(SEQ_C[0]), "C (fault PV)"); return; }
+  if (in.equalsIgnoreCase("sesiCL")) { startSession(SEQ_CL, sizeof(SEQ_CL) / sizeof(SEQ_CL[0]), "CL (uji awal 25 W)"); return; }
+  if (in.equalsIgnoreCase("sesiMalam")) {   // D -> D2 -> E berurutan otomatis (~85 menit)
+    chainSteps[0] = SEQ_D;  chainLen[0] = sizeof(SEQ_D)  / sizeof(SEQ_D[0]);  chainName[0] = "D (train malam)";
+    chainSteps[1] = SEQ_D2; chainLen[1] = sizeof(SEQ_D2) / sizeof(SEQ_D2[0]); chainName[1] = "D2 (val malam)";
+    chainSteps[2] = SEQ_E;  chainLen[2] = sizeof(SEQ_E)  / sizeof(SEQ_E[0]);  chainName[2] = "E (test malam)";
+    chainN = 3; chainPos = 0;
+    startSession(chainSteps[0], chainLen[0], chainName[0]);
+    return;
+  }
   if (in.equalsIgnoreCase("sesiD"))  { startSession(SEQ_D,  sizeof(SEQ_D)  / sizeof(SEQ_D[0]),  "D (train malam)"); return; }
   if (in.equalsIgnoreCase("sesiD2")) { startSession(SEQ_D2, sizeof(SEQ_D2) / sizeof(SEQ_D2[0]), "D2 (val malam)"); return; }
   if (in.equalsIgnoreCase("sesiE"))  { startSession(SEQ_E,  sizeof(SEQ_E)  / sizeof(SEQ_E[0]),  "E (test malam)"); return; }
@@ -1960,6 +2090,18 @@ void handleSerial() {
 // =====================================================================
 void setup() {
   Serial.begin(115200);
+#ifdef ARDUINO_ARCH_ESP32
+  {  // 28 Nov: cetak penyebab reset (diagnosa ESP32 restart sendiri saat duty 40%)
+    delay(300);
+    esp_reset_reason_t rr = esp_reset_reason();
+    const char *rs = rr == ESP_RST_POWERON ? "POWERON (catu baru menyala)" :
+                     rr == ESP_RST_BROWNOUT ? "BROWNOUT (tegangan 3,3 V ESP32 turun!)" :
+                     rr == ESP_RST_PANIC ? "PANIC (crash firmware)" :
+                     (rr == ESP_RST_INT_WDT || rr == ESP_RST_TASK_WDT || rr == ESP_RST_WDT) ? "WATCHDOG (program macet)" :
+                     rr == ESP_RST_SW ? "SOFTWARE" : rr == ESP_RST_EXT ? "EXTERNAL (pin EN / DTR serial)" : "LAIN";
+    Serial.printf("# RESET REASON: %d = %s\n", (int)rr, rs);
+  }
+#endif
   delay(300);
 
   // IO13 mengalami short ke GND saat penyolderan -> WAJIB dikunci sebagai INPUT!
@@ -2068,7 +2210,11 @@ void loop() {
   } else if (currentDimMode == MODE_ADAPTIVE_PIR || currentDimMode == MODE_PIR_CL) {
     // Mode Adaptive DENGAN PIR (BH1750 Ambient + Sensor Gerak PIR); a3: + closed-loop daya
     int level = computeLuxPirTarget(data.lux[0]);
-    updateBatLevel(); batLevelDayReset();
+    if (seqForcedLevel >= 0) level = seqForcedLevel;                    // langkah sesi closed-loop: setpoint tetap
+    // 28 Nov: SELAMA SESI LOGGING peredupan baterai dikunci di level 0 (isi sesi tidak bergantung sisa baterai);
+    // peredupan diuji terpisah lewat uji discharge di luar sesi.
+    if (sessionActive) { batLevel = 0; batN = 0; batIdx = 0; }
+    else { updateBatLevel(); batLevelDayReset(); }
     if (currentDimMode == MODE_PIR_CL) targetPercent = pirClDuty(level);
     else targetPercent = (level > 0) ? (int)lroundf(level * BAT_FRAC[batLevel]) : 0;   // open-loop: duty diskalakan
     if (hplPercent != targetPercent && millis() - lastRampStep >= RAMP_INTERVAL_MS) {
