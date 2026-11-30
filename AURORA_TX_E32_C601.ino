@@ -1531,7 +1531,7 @@ void beep(int times, int onMs = 100, int offMs = 100) {
 // =====================================================================
 //        SESI LOGGING OTOMATIS (untuk pipeline Python / Kalman)
 // =====================================================================
-// Ketik: sesiCL, sesiD, sesiD2, sesiE, sesiMalam (D+D2+E), sesiF1, sesiF2   |   stop = hentikan sesi
+// Ketik: sesiCL, sesiD, sesiD2, sesiE, sesiMalam (D+D2+E), sesiF1, sesiF2, sesiG   |   stop = hentikan sesi
 // Setiap langkah: duty (atau -1 = mode a2), lama [detik], penanda fault, dan instruksi.
 //   mark = -1 : tidak ada penanda
 //   mark =  0 : AKHIR fault  (dicetak "#MARK,t,0")
@@ -1576,23 +1576,27 @@ const SeqStep SEQ_E[] = {   // TEST malam (~40 menit): 20 menit urutan duty + 20
 // F1/F2 (malam): duty > 0 MAKSIMAL 60 s berturut-turut; tiap sesi <= 15 menit. Aksi fisik (tutup sensor / cabut kabel)
 // HANYA di langkah duty 0. F1: 60 s OFF di antara segmen ON (lampu tetap menyala saat sensor ditutup).
 // F2: 45 s OFF; lampu hanya memanas di segmen "normal" (saat tercabut tidak ada beban lampu).
-#define F1_LOOP(D) \
-  {0,60,-1,"Duty 0%. TUTUP sensor lampu (BH1750 0x23) sekarang, selesai sebelum 60 s habis"}, \
-  {D,60,7,"Duty " #D "%, sensor TERTUTUP (fault)"}, \
-  {0,60,0,"Duty 0%. BUKA tutup sensor lampu"}, \
-  {D,60,-1,"Duty " #D "%, sensor TERBUKA (normal)"}
-#define F2_LOOP(D) \
-  {0,45,-1,"Duty 0%. CABUT satu kabel lampu HPL sekarang, selesai sebelum 45 s habis"}, \
-  {D,60,8,"Duty " #D "%, kabel TERCABUT (fault)"}, \
-  {0,45,0,"Duty 0%. PASANG kembali kabel lampu"}, \
-  {D,60,-1,"Duty " #D "%, kabel terpasang (normal)"}
-const SeqStep SEQ_F1[] = {  // LAMP_FAULT: 3 putaran (40/30/40) + 1 fault tambahan (30) = 4 fault, 3 normal, 14,5 menit
-  F1_LOOP(40), F1_LOOP(30), F1_LOOP(40),
-  {0,60,-1,"Duty 0%. TUTUP sensor lampu sekarang, selesai sebelum 60 s habis"},
-  {30,60,7,"Duty 30%, sensor TERTUTUP (fault)"},
-  {0,30,0,"Duty 0%. BUKA tutup sensor lampu. Selesai"}};
-const SeqStep SEQ_F2[] = {  // LOAD_FAULT: 4 putaran (40/30/40/30) = 4 fault, 4 normal, 14,5 menit
-  F2_LOOP(40), F2_LOOP(30), F2_LOOP(40), F2_LOOP(30), {0,30,-1,nullptr}};
+// F1/F2 v3 (29 Nov): fault lebih lama agar recall tidak dibatasi persistence 10 s.
+//   duty 30: ON 60 s ; duty 40/50: ON 45 s (batas panas SEQ_HIGH_MAX_S). OFF 60 s di antara segmen ON.
+//   Urutan 30,40,50,30,40,50 -> 6 fault, 6 normal, ~19 menit. Aksi fisik HANYA saat duty 0.
+#define F1_LOOP(D,T) \
+  {0,60,-1,"Duty 0%. TUTUP sensor lampu (BH1750 0x23), selesai dalam 40 s, tangan menjauh sebelum 60 s"}, \
+  {D,T,7,"Duty " #D "%, sensor TERTUTUP (fault), jangan disentuh"}, \
+  {0,60,0,"Duty 0%. BUKA tutup sensor lampu (sekaligus pendinginan)"}, \
+  {D,T,-1,"Duty " #D "%, sensor TERBUKA (normal), jangan disentuh"}
+#define F2_LOOP(D,T) \
+  {0,60,-1,"Duty 0%. CABUT satu kabel lampu HPL, selesai dalam 40 s"}, \
+  {D,T,8,"Duty " #D "%, kabel TERCABUT (fault), jangan disentuh"}, \
+  {0,60,0,"Duty 0%. PASANG kembali kabel sampai kencang"}, \
+  {D,T,-1,"Duty " #D "%, kabel terpasang (normal)"}
+const SeqStep SEQ_F1[] = {  // LAMP_FAULT
+  F1_LOOP(30,60), F1_LOOP(40,45), F1_LOOP(50,45), F1_LOOP(30,60), F1_LOOP(40,45), F1_LOOP(50,45), {0,10,-1,nullptr}};
+const SeqStep SEQ_F2[] = {  // LOAD_FAULT
+  F2_LOOP(30,60), F2_LOOP(40,45), F2_LOOP(50,45), F2_LOOP(30,60), F2_LOOP(40,45), F2_LOOP(50,45), {0,10,-1,nullptr}};
+// sesiG (29 Nov): data NORMAL duty 50 % (mode orang lewat 25 W). Lampu jangan disentuh. ~21 menit.
+//   Per putaran: OFF 60 -> 50 % 45 s -> OFF 60 -> closed-loop 25 W 45 s. 6 putaran.
+#define G_LOOP {0,60,-1,nullptr}, {50,45,-1,nullptr}, {0,60,-1,nullptr}, {STEP_CL_MOTION,45,-1,nullptr}
+const SeqStep SEQ_G[] = { G_LOOP, G_LOOP, G_LOOP, G_LOOP, G_LOOP, G_LOOP, {0,10,-1,nullptr}};
 
 // ---- Sesi SIANG (lampu mati, duty 0) ----
 const SeqStep SEQ_A[]  = {{0,2700,-1,"Sesi A (train siang) 45 menit: jangan sentuh alat"}};
@@ -2002,6 +2006,7 @@ void printHelp() {
   Serial.println(F("#  sesiC    : fault PV fisik (tutup panel, ikuti buzzer)"));
   Serial.println(F("#  sesiD / sesiD2 / sesiE : sesi malam otomatis (train / val / test)"));
   Serial.println(F("#  sesiF1 / sesiF2       : sesi fault fisik LAMP / LOAD (ikuti bunyi buzzer)"));
+  Serial.println(F("#  sesiG                 : normal duty 50% + closed-loop 25 W (~21 menit, jangan disentuh)"));
   Serial.println(F("#  demo1/demo2/demo3   : demo naik 3->10, 5->15, 2->12 (tahan 10 s dulu)"));
   Serial.println(F("#  turun1/turun2/turun3: demo turun 10->3, 15->5, 12->2 (tahan 15 s dulu)"));
   Serial.println(F("#  stop     : hentikan sesi otomatis"));
@@ -2056,6 +2061,7 @@ void handleSerial() {
   if (in.equalsIgnoreCase("sesiD"))  { startSession(SEQ_D,  sizeof(SEQ_D)  / sizeof(SEQ_D[0]),  "D (train malam)"); return; }
   if (in.equalsIgnoreCase("sesiD2")) { startSession(SEQ_D2, sizeof(SEQ_D2) / sizeof(SEQ_D2[0]), "D2 (val malam)"); return; }
   if (in.equalsIgnoreCase("sesiE"))  { startSession(SEQ_E,  sizeof(SEQ_E)  / sizeof(SEQ_E[0]),  "E (test malam)"); return; }
+  if (in.equalsIgnoreCase("sesiG"))  { startSession(SEQ_G,  sizeof(SEQ_G)  / sizeof(SEQ_G[0]),  "G (normal duty 50)"); return; }
   if (in.equalsIgnoreCase("sesiF1")) { startSession(SEQ_F1, sizeof(SEQ_F1) / sizeof(SEQ_F1[0]), "F1 (LAMP_FAULT)"); return; }
   if (in.equalsIgnoreCase("sesiF2")) { startSession(SEQ_F2, sizeof(SEQ_F2) / sizeof(SEQ_F2[0]), "F2 (LOAD_FAULT)"); return; }
   if (in.equalsIgnoreCase("stop"))   { stopSession("DIBATALKAN"); return; }
