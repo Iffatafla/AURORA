@@ -348,10 +348,13 @@ float prevDutyKF = -1.0f;
 
 // Parameter [L3] & [L4] (Dikalibrasi dari data Baseline CSV & Spesifikasi Lampu 30W)
 const float NIS_THRESHOLD    = 9.0f;   // Ambang NIS = 9.0 (setara 3 sigma / Z = 3.0)
-const float P_MAIN_IDLE_W    = 1.55f;  // Daya idle board (ESP32+Sensor+LoRa) saat Duty = 0% (~1.47W - 1.93W)
-const float NOMINAL_LAMP_W   = 45.0f;  // Daya lampu ekstrapolasi ke duty 100% dari uji 1 Nov (10%=7 W, 40%=27 W P_main).
+const float P_MAIN_IDLE_W    = 1.90f;  // 29 Nov: idle terukur 1,89-1,95 W (dulu 1,55)
+// Daya idle board (ESP32+Sensor+LoRa) saat Duty = 0% (~1.47W - 1.93W)
+const float NOMINAL_LAMP_W   = 52.9f;  // 29 Nov lampu baru: 0,529 W/% (dulu 45)
+// Daya lampu ekstrapolasi ke duty 100% dari uji 1 Nov (10%=7 W, 40%=27 W P_main).
                                         // Hanya prior kasar; diganti parameter hasil identifikasi Kalman
-const float NOMINAL_LAMP_LUX = 1000.0f; // Ekspektasi lux lampu pada Duty 100% (Lux)
+const float NOMINAL_LAMP_LUX = 1082.0f; // 29 Nov lampu baru: 10,82 lux/% (dulu 1000)
+// Ekspektasi lux lampu pada Duty 100% (Lux)
 
 // =====================================================================
 //      SIMULASI FAULT INJECTION VIA SERIAL (TANPA MERUSAK HARDWARE)
@@ -363,9 +366,9 @@ uint32_t lastAutoFaultMs   = 0;
 int      autoFaultStage    = 0;     // Genap = Normal (8 detik), Ganjil = Fault (10 detik)
 
 // ---------------- Subsistem L3 teridentifikasi ----------------
-Subsystem<LOAD_NU>       ssLoad(LOAD);           // z = P_main,  u = duty         (aktif duty >= 5%)
+Subsystem<LOAD_NU>       ssLoad(LOAD);           // z = P_main,  u = [duty, duty*(V_main-12,7)] (aktif duty >= 5%) v3 29 Nov
 Subsystem<LOAD_OFF_NU>   ssLoadOff(LOAD_OFF);    // z = I_main,  u = V_main       (aktif duty < 1%, V_main > 5)
-Subsystem<LAMP_LIGHT_NU> ssLamp(LAMP_LIGHT);     // z = lux_lamp,u = duty,lux_amb (aktif duty >= 5%)
+Subsystem<LAMP_LIGHT_NU> ssLamp(LAMP_LIGHT);     // z = lux_lamp,u = duty (aktif duty >= 5%) v3 29 Nov
 Subsystem<BATTERY_NU>    ssBatt(BATTERY);        // z = V_bat,   u = [I_bat, dI] (aktif V_main > 5) model v2
 FlatlineDetector flatLoad(LOAD_FLAT_N), flatLamp(LAMP_LIGHT_FLAT_N), flatBatt(BATTERY_FLAT_N);
 struct PvStaticState { int run = 0; bool flag = false; float exp = NAN, nu = 0, nis = NAN; int scanRun = 0; } pvS;
@@ -599,7 +602,7 @@ void evaluateAnomalyLayers() {
   {   // load: aktif duty >= 0.05
     bool act = mainValid && dutyF >= 0.05f;
     if (!act) { ssLoad.reset(); flatLoad.reset(); }
-    else { float u[1] = {dutyF}; flatLoad.update(data.mainA); ssLoad.push(txMask ? NAN : data.mainW, u); }
+    else { float u[LOAD_NU] = {dutyF, dutyF * (data.mainV - LOAD_VREF)}; flatLoad.update(data.mainA); ssLoad.push(txMask ? NAN : data.mainW, u); }
   }
   {   // load_off: aktif duty < 0.01 dan V_main > 5
     bool act = mainValid && dutyF < 0.01f && data.mainV > 5.0f;
@@ -725,23 +728,38 @@ void evaluateAnomalyLayers() {
   //    Dibuat LONGGAR (4 Nov): ambang NIS 1.5x val, 10 sampel berturut-turut, batas rasio lebar,
   //    Revisi 15 Nov: histeresis pelepasan DIHAPUS, alarm lepas begitu kondisinya hilang (persistence tetap).
   const int FAULT_RATIO_N   = 10;   // detik berturut-turut untuk aturan rasio (persistence)
+  const float RATIO_P_C      = 1.19f;    // [W]        konstanta model statis P_main (29 Nov)
+  const float RATIO_P_K      = 0.5286f;  // [W/%]
+  const float RATIO_P_KV     = 0.1818f;  // [W/(% V)]
+  const float RATIO_L_K      = 10.82f;   // [lux/%]
+  const float RATIO_DUTY_MIN = 10.0f;    // [%] aturan rasio aktif mulai duty ini
+  const float KF_GATE_FRAC   = 0.25f;    // gerbang besar-efek flag KF (fraksi nilai harapan)
   static int  loadRatioCnt = 0, lampRatioCnt = 0;
   static bool loadLatch = false, lampLatch = false;
   if (data.duty < 5.0f) {                       // lampu mati: tidak ada fault beban/lampu
     loadLatch = lampLatch = false; loadRatioCnt = lampRatioCnt = 0;
   } else if (rampSettlingSamples == 0) {        // saat transisi soft-ramp: status dipertahankan
-    // Revisi 5 Nov: batas rasio dari data 4 Nov (hardware sekarang): P_main ~ 1.7 W + 0.305 W per % duty,
-    // lux_lamp ~ 10 lux per % duty. Duty di atas 40 % (closed-loop) dipotong ke 40 agar lampu panas tidak
-    // dianggap rusak. Normal terendah (lampu panas): P 11.8 W & lux ~155 pada duty 40-60 %.
+    // Revisi 29 Nov (lampu BARU, fit dari sesiD_28Nov, cek di val/test/F1/F2):
+    //   P_main ~ 1,19 + 0,5286 W/% x duty + 0,1818 x duty x (V_main - 12,7)   (40 % @12,7 V -> 22,3 W)
+    //   lux_lamp ~ 10,82 lux/% x duty                                          (40 % -> 433 lux)
+    //   Suku V wajib: daya lampu turun ~7 W per volt pada duty 40 % (11,46 V -> 13,3 W, prediksi 13,3 W).
+    // Duty di atas 40 % dipotong ke 40 (belum ada data normal >40 % untuk lampu baru).
+    // Aturan rasio berlaku mulai duty 10 % (dulu 20 %): pada 10 % lampu baru 7 W vs idle 1,9 W -> terpisah jelas.
     float dRef      = min(data.duty, 40.0f);
-    float expPRatio = 1.7f + 0.305f * dRef;          // 40 % -> 13.9 W
-    float expLRatio = 10.0f * dRef;                  // 40 % -> 400 lux
-    bool loadRatio = mainValid && dRef >= 20.0f && (data.mainW < (0.6f * expPRatio) || data.mainW > (2.0f * expPRatio));
-    bool lampRatio = lampValid && dRef >= 20.0f && data.lux[1] < (0.3f * expLRatio);
+    float expPRatio = RATIO_P_C + RATIO_P_K * dRef + RATIO_P_KV * dRef * (data.mainV - LOAD_VREF);
+    float expLRatio = RATIO_L_K * dRef;
+    bool loadRatio = mainValid && dRef >= RATIO_DUTY_MIN && (data.mainW < (0.6f * expPRatio) || data.mainW > (2.0f * expPRatio));
+    bool lampRatio = lampValid && dRef >= RATIO_DUTY_MIN && data.lux[1] < (0.3f * expLRatio);
     loadRatioCnt = loadRatio ? loadRatioCnt + 1 : 0;
     lampRatioCnt = lampRatio ? lampRatioCnt + 1 : 0;
-    bool loadRaw = mainValid && (ssLoad.flag || flatLoad.flag || loadRatioCnt >= FAULT_RATIO_N);
-    bool lampRaw = lampValid && ((ssLamp.flag && ssLamp.kf.nu < 0.0f) || flatLamp.flag || lampRatioCnt >= FAULT_RATIO_N);
+    // Gerbang besar-efek (29 Nov): flag KF (signifikan secara statistik) baru jadi FAULT bila simpangannya
+    // juga > KF_GATE_FRAC x nilai harapan (signifikan secara praktis). Tanpa gerbang, R/Q lampu baru sangat
+    // kecil -> simpangan 7-15 % (tegangan turun, posisi sensor beda) sudah memicu LOAD/LAMP_FAULT palsu
+    // (F1/F2 fase normal: 107 & 62 detik alarm palsu). Dengan gerbang 25 %: 0 detik.
+    bool loadKF = ssLoad.flag && fabsf(ssLoad.kf.nu) > KF_GATE_FRAC * expPRatio;
+    bool lampKF = ssLamp.flag && ssLamp.kf.nu < -KF_GATE_FRAC * expLRatio;
+    bool loadRaw = mainValid && (loadKF || flatLoad.flag || loadRatioCnt >= FAULT_RATIO_N);
+    bool lampRaw = lampValid && (lampKF || flatLamp.flag || lampRatioCnt >= FAULT_RATIO_N);
     loadLatch = loadRaw;
     lampLatch = lampRaw;
   }

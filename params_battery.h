@@ -1,4 +1,7 @@
-// Model baterai v2 (19 Nov 2026) - dibuat oleh fit_bat.py (lihat AURORA_Update_C501)
+// Model baterai v2.1 (29 Nov 2026) - struktur v2, parameter di-fit ulang dari log lampu baru
+//   (train sesiD_28Nov, val D2_28Nov, test E_28Nov+E_27Nov PIR). Model v2 lama di data ini: 109 detik alarm test.
+//   Perubahan: lewati bila |dI| > 0,3 A (dulu 1 A), BATTERY_FLAT_N 30 -> 180 (I_bat malam konstan sampai 116 s).
+// (v2 asli: fit_bat.py 19 Nov, lihat AURORA_Update_C501)
 // subsistem : battery
 // z = V_bat ; u = [I_bat, dI_bat] ; dt = 1.000 s ; decimate = 1
 // STRUKTUR: A = 1, C = 0  ->  V(k) = V(k-1) + B1*I_bat + B2*dI_bat
@@ -16,19 +19,19 @@
 constexpr int BATTERY_NU = 2;
 constexpr KFParams<2> BATTERY = {
   1.0f,  // A
-  { -7.070561e-05f, -0.095417936f },  // B: [I_bat (V per A per s), dI_bat (V per A)]
+  { -0.00015329f, -0.11402207f },  // B: [I_bat (V per A per s), dI_bat (V per A)]
   0.0f,  // C
-  8.2046961e-07f,  // Q
-  2.9961427e-06f,  // R
-  10.4113f,  // ambang NIS
+  6.07e-07f,  // Q
+  2.35e-07f,  // R
+  13.07f,  // ambang NIS
   5,  // sampel berturut-turut
   1,  // decimation
   1000,  // dt [ms]
   10,  // panjang jendela rata-rata NIS
-  10.0f,  // ambang atas rata-rata NIS (NIS dipotong 10,828; 1,5 x maks val melebihi batas potong)
+  7.67f,  // ambang atas rata-rata NIS (1,5 x maks rata-rata-10 val)
   -1.0f  // jendela bawah NONAKTIF: resolusi V INA219 4 mV -> NIS=0 sering pada data normal. Beku dicek lewat flatBatt (I_bat)
 };
-constexpr int BATTERY_FLAT_N = 30;
+constexpr int BATTERY_FLAT_N = 180;
 constexpr float BATTERY_TAU_S = 0.0f;   // A = 1: tidak ada konstanta waktu
-constexpr float BATTERY_SKIP_DI_A = 1.0f;   // lompatan arus pemicu lewati
+constexpr float BATTERY_SKIP_DI_A = 0.3f;   // lompatan arus pemicu lewati
 constexpr int   BATTERY_SKIP_N    = 4;      // sampel dilewati setelah pemicu
