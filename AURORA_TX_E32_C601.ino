@@ -727,7 +727,7 @@ void evaluateAnomalyLayers() {
   // 2. Beban & lampu saat menyala stabil (duty >= 5% dan soft-ramp selesai). Sama dengan run_all.py
   //    Dibuat LONGGAR (4 Nov): ambang NIS 1.5x val, 10 sampel berturut-turut, batas rasio lebar,
   //    Revisi 15 Nov: histeresis pelepasan DIHAPUS, alarm lepas begitu kondisinya hilang (persistence tetap).
-  const int FAULT_RATIO_N   = 10;   // detik berturut-turut untuk aturan rasio (persistence)
+  const int FAULT_RATIO_N   = 3;    // detik berturut-turut aturan rasio (29 Nov: 10 -> 3, latensi ~3-4 s, 0 alarm palsu di train/val/test)
   const float RATIO_P_C      = 1.19f;    // [W]        konstanta model statis P_main (29 Nov)
   const float RATIO_P_K      = 0.5286f;  // [W/%]
   const float RATIO_P_KV     = 0.1818f;  // [W/(% V)]

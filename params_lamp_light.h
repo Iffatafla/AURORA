@@ -19,7 +19,7 @@ constexpr KFParams<1> LAMP_LIGHT = {
   14.83715f,  // Q
   0.04307325f,  // R
   57.6f,  // ambang NIS
-  10,  // sampel berturut-turut
+  3,  // sampel berturut-turut (29 Nov: 10 -> 3)
   1,  // decimation (tick dasar per langkah filter)
   1000,  // dt [ms]
   10,  // panjang jendela rata-rata NIS

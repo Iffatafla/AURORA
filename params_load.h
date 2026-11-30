@@ -24,7 +24,7 @@ constexpr KFParams<2> LOAD = {
   0.011470788f,  // Q
   0.0020197961f,  // R
   230.8f,  // ambang NIS
-  10,  // sampel berturut-turut
+  3,  // sampel berturut-turut (29 Nov: 10 -> 3)
   1,  // decimation (tick dasar per langkah filter)
   1000,  // dt [ms]
   10,  // panjang jendela rata-rata NIS
