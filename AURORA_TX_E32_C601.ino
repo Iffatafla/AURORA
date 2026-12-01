@@ -1429,10 +1429,20 @@ int pirClDuty(int level) {
     // Saat sesi logging (level dipaksa), JANGAN tahan kenaikan daya: model/aturan lampu masih milik lampu lama,
     // alarm LOAD/LAMP palsu akan mengunci closed-loop di bawah 25 W (diubah 26 Nov saat lampu diganti).
     bool lampBad = seqForcedLevel < 0 && (data.faultMask & ((1u << LAMP_FAULT) | (1u << LOAD_FAULT))) != 0;
+    // 30 Nov: feed-forward dari model statis lampu baru saat level berubah (mis. standby -> gerakan),
+    //   lalu koreksi integral lebih cepat. Dulu (gain 0,04, deadband 0,5 W) butuh >25 s ke 25 W,
+    //   sementara level gerakan hanya ditahan maks 45 s (log 30 Nov: 22,7 -> 24,1 W dalam 20 s).
+    //   P ~ 1,19 + 0,5286 d + 0,1818 d (V - 12,7)  ->  d_ff = (ref - 1,19) / (0,5286 + 0,1818 (V - 12,7))
+    static int prevClLevel = -1;
+    if (level != prevClLevel) {
+      prevClLevel = level;
+      float slope = 0.5286f + 0.1818f * ((data.mainOk && !isnan(data.mainV) ? data.mainV : 12.7f) - 12.7f);
+      if (slope > 0.2f && !lampBad) clMul = ((ref - 1.19f) / slope) / (float)level;
+    }
     if (data.mainOk && !isnan(data.mainW) && hplPercent == targetPercent) {
       float err = ref - data.mainW;
       if (lampBad && err > 0) err = 0;
-      if (fabs(err) > 0.5f) clMul *= 1.0f + constrain(0.04f * err / ref, -0.03f, 0.03f);
+      if (fabs(err) > 0.4f) clMul *= 1.0f + constrain(0.25f * err / ref, -0.08f, 0.08f);
     }
     clMul = constrain(clMul, 0.3f, (float)CL_DUTY_LIMIT / level);
   }
