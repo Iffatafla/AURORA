@@ -205,7 +205,7 @@ String loraRxBuf;
 uint32_t consecutiveLoraTimeout = 0;
 // MODE LOGGING: false = kode 13 COMMUNICATION_FAULT tidak pernah dinaikkan (RX/dashboard tidak dinyalakan,
 // atau konfigurasi LoRa gagal). Ubah ke true saat sistem lengkap (TX + RX + dashboard) dipakai.
-const bool LORA_COMM_FAULT_ON = false;
+const bool LORA_COMM_FAULT_ON = true;   // 30 Nov: diaktifkan lagi untuk deploy (false hanya untuk logging tanpa RX)
 bool     loraTxFlag = false;   // 1 pada baris CSV berikutnya setelah LoRa memancar (untuk pipeline Python)
 
 // =====================================================================
@@ -369,6 +369,9 @@ int      autoFaultStage    = 0;     // Genap = Normal (8 detik), Ganjil = Fault 
 Subsystem<LOAD_NU>       ssLoad(LOAD);           // z = P_main,  u = [duty, duty*(V_main-12,7)] (aktif duty >= 5%) v3 29 Nov
 Subsystem<LOAD_OFF_NU>   ssLoadOff(LOAD_OFF);    // z = I_main,  u = V_main       (aktif duty < 1%, V_main > 5)
 Subsystem<LAMP_LIGHT_NU> ssLamp(LAMP_LIGHT);     // z = lux_lamp,u = duty (aktif duty >= 5%) v3 29 Nov
+const float BATT_DOMAIN_OFF_V = 12.0f;   // di bawah ini detektor BATTERY_ABNORMAL berhenti menilai
+const float BATT_DOMAIN_ON_V  = 12.2f;   // di atas ini mulai menilai lagi (histeresis)
+bool battOutDomain = false;
 Subsystem<BATTERY_NU>    ssBatt(BATTERY);        // z = V_bat,   u = [I_bat, dI] (aktif V_main > 5) model v2
 FlatlineDetector flatLoad(LOAD_FLAT_N), flatLamp(LAMP_LIGHT_FLAT_N), flatBatt(BATTERY_FLAT_N);
 struct PvStaticState { int run = 0; bool flag = false; float exp = NAN, nu = 0, nis = NAN; int scanRun = 0; } pvS;
@@ -616,6 +619,13 @@ void evaluateAnomalyLayers() {
   }
   {   // battery: aktif V_main > 5
     bool act = battValid && mainValid && data.mainV > 5.0f;
+    // 30 Nov: model baterai hanya valid untuk Vbat >= 12 V (domain latih). Histeresis 12.0 / 12.2 V.
+    // Di bawahnya BATTERY_LOW + peredupan yang menangani; detektor NIS tidak dinilai (hindari alarm model-di-luar-domain).
+    if (battValid && !isnan(data.battV)) {
+      if (battOutDomain && data.battV > BATT_DOMAIN_ON_V) battOutDomain = false;
+      else if (!battOutDomain && data.battV < BATT_DOMAIN_OFF_V) battOutDomain = true;
+    }
+    if (battOutDomain) act = false;
     // v2 (19 Nov): u = [I_bat, dI_bat]; lewati + reset filter saat sapuan MPPT atau lompatan arus > 1 A
     static float prevBattA = NAN; static int battSkip = 0;
     float dI = isnan(prevBattA) ? 0.0f : data.battA - prevBattA;
@@ -759,7 +769,10 @@ void evaluateAnomalyLayers() {
     bool loadKF = ssLoad.flag && fabsf(ssLoad.kf.nu) > KF_GATE_FRAC * expPRatio;
     bool lampKF = ssLamp.flag && ssLamp.kf.nu < -KF_GATE_FRAC * expLRatio;
     bool loadRaw = mainValid && (loadKF || flatLoad.flag || loadRatioCnt >= FAULT_RATIO_N);
-    bool lampRaw = lampValid && (lampKF || flatLamp.flag || lampRatioCnt >= FAULT_RATIO_N);
+    // 30 Nov: flatline lux_lamp TIDAK lagi memicu LAMP_FAULT. Di standby a3 (duty tetap ~10 %) lux lampu baru
+    //   bisa identik >300 s (log malam 30 Nov: 327 s) -> LAMP_FAULT palsu 28 s. Sensor beku tetap tertangkap
+    //   oleh KF + aturan rasio begitu duty berubah (lux tidak ikut berubah -> residu besar).
+    bool lampRaw = lampValid && (lampKF || lampRatioCnt >= FAULT_RATIO_N);
     loadLatch = loadRaw;
     lampLatch = lampRaw;
   }
@@ -786,7 +799,7 @@ void evaluateAnomalyLayers() {
   if (pvS.flag && pvS.nu < 0.0f) raise(PV_LOW_GENERATION);
 
   // 4. Dinamika baterai
-  if (battValid && (ssBatt.flag || flatBatt.flag))
+  if (battValid && !battOutDomain && (ssBatt.flag || flatBatt.flag))
     raise(BATTERY_ABNORMAL);
 
   // 5. Dinamika termal (kenaikan mendadak NTC #1, NTC #3, atau LM75B)
@@ -2167,11 +2180,11 @@ void setup() {
   beep(2);
   // Mulai pada PWM 0% (Manual) agar aman saat pertama disambung ke Panel Surya + Baterai
   // Ketik angka 0..100, 't', 'd', atau 'a' kapan saja di Serial Monitor untuk mengubah mode PWM
-  // Mode default saat boot: ADAPTIVE DIMMING (sensor cahaya + panel surya + PIR).
+  // Mode default saat boot: a3 = ADAPTIVE PIR + CLOSED-LOOP daya (standby 6,5 W / cooldown 11 W / gerakan 25 W).
   // Sesi logging / duty manual / mode lain dipilih lewat perintah Serial.
   applySyncedPWM(0);
   targetPercent = 0;
-  startAdaptivePirMode();
+  startPirClMode();   // 30 Nov: mode default saat boot/reset = a3 (PIR + closed-loop, gerakan 25 W)
   lastLoRa = millis();
 
   // Langsung cetak header CSV pertama kali saat boot
