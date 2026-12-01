@@ -159,6 +159,7 @@ float batAvgV  = NAN;                 // rata-rata V_bat berbeban 60 s
 const int SESI_DUTY_MAX = 50;   // batas duty manual SAAT SESI (lampu baru 26 Nov: 50% = 25 W)
 extern bool sessionActive;
 const int DUTY_MAX = 40;
+const int A2_MAX_DUTY = 47;   // 1 Des: level gerakan mode a2 (PIR open-loop) maks 47% (batas permintaan; ~26,0 W di 12,7 V menurut model statis)
 const uint32_t PIR_FULL_MAX_MS = 45000;   // level penuh (gerakan) maks 45 s berturut-turut
 const uint32_t PIR_REST_MS     = 60000;   // lalu standby paksa 60 s   // uji 1 Nov: >40% lampu mati (proteksi trip), 40% ~27 W P_main
 // Duty standby (mode PIR, tanpa gerakan, malam).
@@ -1275,7 +1276,9 @@ void printAll() {
 void applySyncedPWM(int pct) {
   // Batas duty: DUTY_MAX untuk semua mode, kecuali closed-loop (boleh sampai CL_DUTY_LIMIT)
   bool clMode   = (currentDimMode == MODE_CLOSED_LOOP || currentDimMode == MODE_PIR_CL);
-  hplPercent    = constrain(pct, 0, clMode ? max(DUTY_MAX, CL_DUTY_LIMIT) : (sessionActive ? SESI_DUTY_MAX : DUTY_MAX));
+  int dutyCap   = clMode ? max(DUTY_MAX, CL_DUTY_LIMIT)
+                         : (sessionActive ? SESI_DUTY_MAX : (currentDimMode == MODE_ADAPTIVE_PIR ? A2_MAX_DUTY : DUTY_MAX));   // a2 di luar sesi: maks A2_MAX_DUTY (47%)
+  hplPercent    = constrain(pct, 0, dutyCap);
   currentPwmRaw = ((uint32_t)hplPercent * PWM_MAX) / 100;
 
   ledcWrite(PIN_PWM_HPL, currentPwmRaw);
@@ -1477,7 +1480,7 @@ void startAdaptivePirMode() {
   pirMotionActive  = false;
   if (!csvOnlyMode) {
     Serial.println(F(">> Mode ADAPTIVE DENGAN PIR (BH1750 Ambient + Sensor PIR) Aktif!"));
-    Serial.printf("   (Siang=0%% | Standby=%d%% | Ada Gerakan PIR=%d%% -> Cooldown 20%% -> Standby)\n", standbyDuty, DUTY_MAX);
+    Serial.printf("   (Siang=0%% | Standby=%d%% | Ada Gerakan PIR=%d%% -> Cooldown 20%% -> Standby)\n", standbyDuty, A2_MAX_DUTY);
   }
 }
 
@@ -2258,6 +2261,12 @@ void loop() {
     // Mode Adaptive DENGAN PIR (BH1750 Ambient + Sensor Gerak PIR); a3: + closed-loop daya
     int level = computeLuxPirTarget(data.lux[0]);
     if (seqForcedLevel >= 0) level = seqForcedLevel;                    // langkah sesi closed-loop: setpoint tetap
+    // 1 Des: mode a2 (open-loop): level gerakan = A2_MAX_DUTY (47%) -- a3 tetap memakai level DUTY_MAX (setpoint 25 W).
+    //   a2 tidak punya derating suhu -> bila NTC3 >= CL_T_SOFT_START (45 C) level gerakan kembali ke DUTY_MAX (40%).
+    if (currentDimMode == MODE_ADAPTIVE_PIR && seqForcedLevel < 0 && level >= DUTY_MAX) {
+      float Tn = data.ntcT[NTC_CTRL_INDEX];
+      level = (!isnan(Tn) && Tn >= CL_T_SOFT_START) ? DUTY_MAX : A2_MAX_DUTY;
+    }
     // 28 Nov: SELAMA SESI LOGGING peredupan baterai dikunci di level 0 (isi sesi tidak bergantung sisa baterai);
     // peredupan diuji terpisah lewat uji discharge di luar sesi.
     if (sessionActive) { batLevel = 0; batN = 0; batIdx = 0; }
