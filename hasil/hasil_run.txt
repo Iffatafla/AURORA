@@ -1,0 +1,153 @@
+AURORA - hasil run 2026-12-02 21:54 | Python 3.13.18
+
+======================================================================
+### data.py
+======================================================================
+train 8 run [106, 1674, 1, 284, 262, 627, 484, 7] lampu-on s: 2649
+val 1 run [1101] lampu-on s: 891
+test 3 run [1074, 556, 1200] lampu-on s: 2603
+F1 [968]
+F2 [946]
+(selesai 0.2 s)
+
+======================================================================
+### fit.py
+======================================================================
+[load] A=0.11654 B=[45.25908537] C=1.6541 Q=0.02844 R=0.00202 edgeQR=False tau=0.46521392586116617
+   n train/val/test=2612/890/2598  meanNIS tr=0.99 va=1.32 te=13.90
+   p99.9 val=67.99 -> thr=101.98; whi=12.99 wlo=0.0000; detik alarm tr/va/te=0/0/6
+[lamp_light] A=0.06578 B=[970.42086028] C=10.7081 Q=14.84 R=0.04307 edgeQR=False tau=0.3674507538435953
+   n train/val/test=2612/890/2598  meanNIS tr=1.01 va=1.61 te=5.09
+   p99.9 val=38.41 -> thr=57.61; whi=12.99 wlo=0.0039; detik alarm tr/va/te=0/0/0
+[load(+V)] A=0.10976 B=[47.0236573  15.40493981] C=1.0812 Q=0.01147 R=0.00202 edgeQR=False tau=0.4525937795281281
+   n train/val/test=2612/890/2598  meanNIS tr=1.00 va=1.01 te=3.13
+   p99.9 val=153.88 -> thr=230.82; whi=7.40 wlo=0.0001; detik alarm tr/va/te=0/0/58
+parameter disimpan ke params_fit_baru.json (params.json acuan tidak ditimpa)
+(selesai 10.6 s)
+
+======================================================================
+### stat.py
+======================================================================
+P = 1.190 + 0.5286 d + 0.1818 d(V-12.7)
+lux = 10.820 d (tanpa intersep)
+val rasio P obs/eksp p1/med/max 0.99/1.00/1.01  lux p1/med/max 0.96/1.04/1.13
+test rasio P obs/eksp p1/med/max 0.98/1.00/1.01  lux p1/med/max 0.92/1.02/1.04
+F1 rasio P obs/eksp p1/med/max 0.98/0.99/1.00  lux p1/med/max 0.00/0.84/0.90
+F2 rasio P obs/eksp p1/med/max 0.08/0.96/0.99  lux p1/med/max 0.01/0.82/0.87
+cek V rendah 11.46 V duty 40: eksp 13.3 obs 13.3
+tr run konstan I_bat terpanjang 116
+va run konstan I_bat terpanjang 55
+te run konstan I_bat terpanjang 75
+(selesai 0.1 s)
+
+======================================================================
+### sim.py
+======================================================================
+== A: tanpa gerbang
+  train: detik LOAD=0 LAMP=319 sumber=[  0.   0.   0.   0. 318.   0.]
+  val: detik LOAD=0 LAMP=198 sumber=[  0   0   0   0 195   0]
+  test: detik LOAD=23 LAMP=85 sumber=[ 6 12  0  0 79  0]
+  F1 [lamp] per-detik P=0.488 R=0.667 F1=0.564 (TP 102 FP 107 FN 51) | kejadian 5/5 terdeteksi, latensi s=[10, 10, 10, 10, 10]
+  F1 [load] per-detik P=0.000 R=0.000 F1=0.000 (TP 0 FP 22 FN 0) | kejadian 0/0 terdeteksi, latensi s=[]
+  F2 [load] per-detik P=0.631 R=0.679 F1=0.654 (TP 106 FP 62 FN 50) | kejadian 5/5 terdeteksi, latensi s=[10, 10, 10, 10, 10]
+  F2 [lamp] per-detik P=0.495 R=0.679 F1=0.573 (TP 106 FP 108 FN 50) | kejadian 5/5 terdeteksi, latensi s=[10, 10, 10, 10, 10]
+   sumber F1 [ 21   0   0 200   0  85]  F2 [158   0  89 202   0  89]
+== B: flatN 60/300
+  train: detik LOAD=0 LAMP=0 sumber=[0. 0. 0. 0. 0. 0.]
+  val: detik LOAD=0 LAMP=0 sumber=[0 0 0 0 0 0]
+  test: detik LOAD=8 LAMP=0 sumber=[6 0 0 0 0 0]
+  F1 [lamp] per-detik P=0.488 R=0.667 F1=0.564 (TP 102 FP 107 FN 51) | kejadian 5/5 terdeteksi, latensi s=[10, 10, 10, 10, 10]
+  F1 [load] per-detik P=0.000 R=0.000 F1=0.000 (TP 0 FP 22 FN 0) | kejadian 0/0 terdeteksi, latensi s=[]
+  F2 [load] per-detik P=0.631 R=0.679 F1=0.654 (TP 106 FP 62 FN 50) | kejadian 5/5 terdeteksi, latensi s=[10, 10, 10, 10, 10]
+  F2 [lamp] per-detik P=0.495 R=0.679 F1=0.573 (TP 106 FP 108 FN 50) | kejadian 5/5 terdeteksi, latensi s=[10, 10, 10, 10, 10]
+   sumber F1 [ 21   0   0 200   0  85]  F2 [158   0  89 202   0  89]
+== C: B + gerbang 25%
+  train: detik LOAD=0 LAMP=0 sumber=[0. 0. 0. 0. 0. 0.]
+  val: detik LOAD=0 LAMP=0 sumber=[0 0 0 0 0 0]
+  test: detik LOAD=0 LAMP=0 sumber=[0 0 0 0 0 0]
+  F1 [lamp] per-detik P=1.000 R=0.667 F1=0.800 (TP 102 FP 0 FN 51) | kejadian 5/5 terdeteksi, latensi s=[10, 10, 10, 10, 10]
+  F1 [load] per-detik P=0.000 R=0.000 F1=0.000 (TP 0 FP 0 FN 0) | kejadian 0/0 terdeteksi, latensi s=[]
+  F2 [load] per-detik P=1.000 R=0.679 F1=0.809 (TP 106 FP 0 FN 50) | kejadian 5/5 terdeteksi, latensi s=[10, 10, 10, 10, 10]
+  F2 [lamp] per-detik P=1.000 R=0.679 F1=0.809 (TP 106 FP 0 FN 50) | kejadian 5/5 terdeteksi, latensi s=[10, 10, 10, 10, 10]
+   sumber F1 [ 0  0  0 97  0 85]  F2 [101   0  89 101   0  89]
+== D: C + model V
+  train: detik LOAD=0 LAMP=0 sumber=[0. 0. 0. 0. 0. 0.]
+  val: detik LOAD=0 LAMP=0 sumber=[0 0 0 0 0 0]
+  test: detik LOAD=0 LAMP=0 sumber=[0 0 0 0 0 0]
+  F1 [lamp] per-detik P=1.000 R=0.667 F1=0.800 (TP 102 FP 0 FN 51) | kejadian 5/5 terdeteksi, latensi s=[10, 10, 10, 10, 10]
+  F1 [load] per-detik P=0.000 R=0.000 F1=0.000 (TP 0 FP 0 FN 0) | kejadian 0/0 terdeteksi, latensi s=[]
+  F2 [load] per-detik P=1.000 R=0.679 F1=0.809 (TP 106 FP 0 FN 50) | kejadian 5/5 terdeteksi, latensi s=[10, 10, 10, 10, 10]
+  F2 [lamp] per-detik P=1.000 R=0.679 F1=0.809 (TP 106 FP 0 FN 50) | kejadian 5/5 terdeteksi, latensi s=[10, 10, 10, 10, 10]
+   sumber F1 [ 0  0  0 97  0 85]  F2 [101   0  89 101   0  89]
+(selesai 0.6 s)
+
+======================================================================
+### bat.py
+======================================================================
+skip dI>1.0 N=4: B=[-0.00020807 -0.13214513] Q=9.52e-07 R=4.32e-07 thr=7.23 whi=8.46 filter-aktif=[3412, 1101, 2818] alarm tr/va/te=[2, 0, 0]
+skip dI>0.3 N=4: B=[-0.00015329 -0.11402207] Q=6.07e-07 R=2.35e-07 thr=13.07 whi=7.67 filter-aktif=[3308, 1078, 2443] alarm tr/va/te=[0, 0, 0]
+skip dI>0.3 N=6: B=[-0.00014431 -0.11399023] Q=5.52e-07 R=2.41e-07 thr=13.10 whi=7.79 filter-aktif=[3266, 1068, 2349] alarm tr/va/te=[0, 0, 0]
+skip dI>0.3 N=8: B=[-0.00014007 -0.11398337] Q=5.24e-07 R=2.38e-07 thr=13.38 whi=7.87 filter-aktif=[3224, 1058, 2252] alarm tr/va/te=[0, 0, 0]
+skip dI>0.3 N=10: B=[-0.00013318 -0.11396399] Q=4.98e-07 R=2.45e-07 thr=13.19 whi=7.85 filter-aktif=[3182, 1048, 2177] alarm tr/va/te=[0, 0, 0]
+LAMA: [23, 2, 109]
+(selesai 18.9 s)
+
+======================================================================
+### inject_new.py
+======================================================================
+Normal (tanpa injeksi) test: [(0, 0), (0, 0), (0, 0)]
+gangguan                         kejadian  latensi(med/maks)  recall/detik  FP-lain
+LOAD drop 20%                      0/21               -        0.00       0
+LOAD drop 30%                     21/21           2/5 s        0.97       0
+LOAD drop 50%                     21/21           2/2 s        0.97       0
+LOAD putus (P=idle 1,9 W)         21/21           2/2 s        0.97       0
+LOAD naik 30%                     21/21           2/2 s        0.97       0
+LOAD naik 60%                     21/21           2/2 s        0.97       0
+LAMP lux turun 20%                 0/21               -        0.00       0
+LAMP lux turun 30%                21/21           2/2 s        0.97       0
+LAMP lux turun 50%                21/21           2/2 s        0.97       0
+LAMP sensor tertutup (lux 0)      21/21           2/2 s        0.97       0
+LAMP drift -1%/s                  16/21         27/28 s        0.68       0
+(selesai 4.4 s)
+
+======================================================================
+### inject_bat.py
+======================================================================
+Normal (tanpa injeksi): 0 detik alarm dari 6829 detik filter aktif
+gangguan                             kejadian  latensi(med/maks)  FP-lain
+lompatan menetap -0.05 V (60 s)        0/29               -      0
+lompatan menetap -0.10 V (60 s)        0/29               -      0
+lompatan menetap -0.20 V (60 s)        0/29               -      0
+lompatan menetap +0.10 V (60 s)        0/29               -      0
+lompatan menetap +0.20 V (60 s)        0/29               -      0
+drift -2 mV/s (60 s)                   2/29         20/25 s      0
+drift -5 mV/s (60 s)                  29/29           3/6 s      0
+derau +20 mV rms (60 s)               29/29           3/3 s      0
+(selesai 0.3 s)
+
+======================================================================
+### leak.py
+======================================================================
+I_main duty0: n=1229 min/med/max 0.147/0.148/0.153
+train detik duty0 / alarm (normal): (792, 0)
+val detik duty0 / alarm (normal): (210, 0)
+test detik duty0 / alarm (normal): (227, 0)
+F1 detik duty0 / alarm (normal): (654, 0)
+F2 detik duty0 / alarm (normal): (629, 0)
+--- injeksi sintetis arus bocor ke I_main saat duty 0 (test+val+train):
+  +0.05 A : alarm 1144 / 1229 detik duty0 (93%)
+  +0.10 A : alarm 1184 / 1229 detik duty0 (96%)
+  +0.15 A : alarm 1186 / 1229 detik duty0 (97%)
+  +0.20 A : alarm 1229 / 1229 detik duty0 (100%)
+  +0.30 A : alarm 1229 / 1229 detik duty0 (100%)
+  +0.48 A : alarm 1229 / 1229 detik duty0 (100%)
+(selesai 0.2 s)
+
+======================================================================
+### f1cmp.py
+======================================================================
+F1 29Nov (persistence 10 s): P=1.000 R=0.803 F1=0.891 (TP 244 FP 0 FN 60) | 6/6 kejadian, latensi [10, 10, 10, 10, 10, 10]
+F1 30Nov (persistence 3 s): P=1.000 R=0.941 F1=0.969 (TP 286 FP 0 FN 18) | 6/6 kejadian, latensi [3, 3, 3, 3, 3, 3]
+F2 29Nov (persistence 10 s): P=1.000 R=0.766 F1=0.868 (TP 233 FP 0 FN 71) | 6/6 kejadian, latensi [11, 12, 12, 12, 12, 12]
+F2 30Nov (persistence 3 s): P=1.000 R=0.922 F1=0.959 (TP 284 FP 0 FN 24) | 6/6 kejadian, latensi [4, 4, 4, 4, 4, 4]
+(selesai 0.0 s)

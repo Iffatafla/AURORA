@@ -1,0 +1,4 @@
+__pycache__/
+*.pyc
+.vscode/
+analisis/params_fit_baru.json
