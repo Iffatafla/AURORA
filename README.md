@@ -1,11 +1,12 @@
 # AURORA – Analisis Deteksi Anomali (C-601)
 
-Kode Python dan data logging untuk mereproduksi parameter *Kalman filter* + NIS
-dan seluruh hasil evaluasi pada laporan C-601 (lampu baru, *firmware* `AURORA_TX_E32_C601`).
+Kode Python dan data logging untuk mereproduksi parameter *Kalman filter* + NIS dan seluruh hasil evaluasi pada laporan C-601 (lampu baru, *firmware* `AURORA_TX_E32_C601`).
+
+**Firmware final yang digunakan pada C-601:** [`AURORA_TX_E32_C601.ino`](https://github.com/Iffatafla/AURORA/blob/main/AURORA_TX_E32_C601.ino)
 
 ## Struktur
 
-```
+```text
 analisis/          skrip Python
   jalankan_semua.py  menjalankan seluruh analisis berurutan
   params.json        parameter model L3 acuan (dipakai sim.py)
@@ -17,7 +18,7 @@ hasil/hasil_run.txt  keluaran acuan dari jalankan_semua.py
 
 Python 3.9+ dengan numpy (lihat `requirements.txt`).
 
-```
+```bash
 pip install -r requirements.txt
 python analisis/jalankan_semua.py
 ```
